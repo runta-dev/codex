@@ -3225,14 +3225,19 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "codex-file-system",
+ "codex-utils-path-uri",
  "crossbeam-channel",
+ "globset",
  "ignore",
  "nucleo",
  "pretty_assertions",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
