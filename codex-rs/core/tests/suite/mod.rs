@@ -145,6 +145,7 @@ mod rollout_budget;
 mod rollout_list_find;
 mod safety_buffering;
 mod safety_check_downgrade;
+mod search_file;
 mod search_tool;
 mod send_user_message_async;
 mod settings_commits;
