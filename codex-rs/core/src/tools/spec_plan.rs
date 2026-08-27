@@ -24,6 +24,7 @@ use crate::tools::handlers::ReadMcpResourceHandler;
 use crate::tools::handlers::RequestPermissionsHandler;
 use crate::tools::handlers::RequestPluginInstallHandler;
 use crate::tools::handlers::RequestUserInputHandler;
+use crate::tools::handlers::SearchFileHandler;
 use crate::tools::handlers::SendUserMessageAsyncHandler;
 use crate::tools::handlers::SleepHandler;
 use crate::tools::handlers::TestSyncHandler;
@@ -48,6 +49,7 @@ use crate::tools::handlers::multi_agents_v2::ListAgentsHandler as ListAgentsHand
 use crate::tools::handlers::multi_agents_v2::SendMessageHandler as SendMessageHandlerV2;
 use crate::tools::handlers::multi_agents_v2::SpawnAgentHandler as SpawnAgentHandlerV2;
 use crate::tools::handlers::multi_agents_v2::WaitAgentHandler as WaitAgentHandlerV2;
+use crate::tools::handlers::search_file_spec::SearchFileToolOptions;
 use crate::tools::handlers::tool_search_spec::ToolSearchSourceListing;
 use crate::tools::handlers::view_image_spec::ViewImageToolOptions;
 use crate::tools::hosted_spec::WebSearchToolOptions;
@@ -1138,6 +1140,18 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
                 turn_context.model_info(),
             ),
             include_environment_id,
+        }));
+    }
+
+    if environment_mode.has_environment()
+        && features.enabled(Feature::SearchFile)
+        && context
+            .environments
+            .turn_environments()
+            .any(|environment| environment.file_search_supported)
+    {
+        registry.add(SearchFileHandler::new(SearchFileToolOptions {
+            include_environment_id: matches!(environment_mode, ToolEnvironmentMode::Multiple),
         }));
     }
 }

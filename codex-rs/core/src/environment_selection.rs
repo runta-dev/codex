@@ -140,6 +140,7 @@ struct ResolvedEnvironment {
     temporary_directories: Option<Vec<PathUri>>,
     shell_snapshot: ShellSnapshotTask,
     shell_snapshot_v2_supported: bool,
+    file_search_supported: bool,
     installed_config: Option<EnvironmentConfig>,
 }
 
@@ -260,6 +261,7 @@ impl ThreadEnvironments {
                         temporary_directories: environment.temporary_directories,
                         shell_snapshot: environment.shell_snapshot,
                         shell_snapshot_v2_supported: environment.shell_snapshot_v2_supported,
+                        file_search_supported: environment.file_search_supported,
                         installed_config: None,
                     }))
                     .boxed()
@@ -623,35 +625,44 @@ impl ThreadEnvironments {
         };
         // Resolve the attachment only after both prerequisites are ready.
         let ((), installed_config) = tokio::try_join!(connection_ready, configuration_ready)?;
-        let (shell, temporary_directories, shell_snapshot_v2_supported) = if environment.is_remote()
-        {
-            match environment.info().await {
-                Ok(info) => {
-                    let temporary_directories = info.temporary_directories;
-                    let shell_snapshot_v2_supported = info.capabilities.shell_snapshot_v2;
-                    let shell = match Shell::from_environment_shell_info(info.shell) {
-                        Ok(shell) => Some(shell),
-                        Err(err) => {
-                            tracing::warn!(
-                                "failed to resolve shell for environment `{environment_id}`: {err}"
-                            );
-                            None
-                        }
-                    };
-                    (shell, temporary_directories, shell_snapshot_v2_supported)
+        let (shell, temporary_directories, shell_snapshot_v2_supported, file_search_supported) =
+            if environment.is_remote() {
+                match environment.info().await {
+                    Ok(info) => {
+                        let temporary_directories = info.temporary_directories;
+                        let shell_snapshot_v2_supported = info.capabilities.shell_snapshot_v2;
+                        let file_search_supported = info.capabilities.file_search;
+                        let shell = match Shell::from_environment_shell_info(info.shell) {
+                            Ok(shell) => Some(shell),
+                            Err(err) => {
+                                tracing::warn!(
+                                    "failed to resolve shell for environment `{environment_id}`: {err}"
+                                );
+                                None
+                            }
+                        };
+                        (
+                            shell,
+                            temporary_directories,
+                            shell_snapshot_v2_supported,
+                            file_search_supported,
+                        )
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "failed to get info for environment `{environment_id}`: {err}"
+                        );
+                        (None, None, false, false)
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!("failed to get info for environment `{environment_id}`: {err}");
-                    (None, None, false)
-                }
-            }
-        } else {
-            (
-                Some(local_shell),
-                Some(EnvironmentInfo::local_temporary_directories()),
-                cfg!(unix),
-            )
-        };
+            } else {
+                (
+                    Some(local_shell),
+                    Some(EnvironmentInfo::local_temporary_directories()),
+                    cfg!(unix),
+                    true,
+                )
+            };
         let task = shell_snapshot
             .build(Arc::clone(&environment), selection.cwd, shell.clone())
             .boxed()
@@ -665,6 +676,7 @@ impl ThreadEnvironments {
             temporary_directories,
             shell_snapshot: task,
             shell_snapshot_v2_supported,
+            file_search_supported,
             installed_config,
         })
     }
@@ -742,6 +754,7 @@ impl TurnEnvironmentState {
                 turn_environment.shell_snapshot = environment.shell_snapshot;
                 turn_environment.shell_snapshot_v2_supported =
                     environment.shell_snapshot_v2_supported;
+                turn_environment.file_search_supported = environment.file_search_supported;
                 turn_environment.temporary_directories = environment.temporary_directories;
                 Some(Self::Ready(turn_environment))
             }

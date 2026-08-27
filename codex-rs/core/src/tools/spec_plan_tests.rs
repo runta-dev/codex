@@ -485,6 +485,48 @@ fn apply_patch_accepts_environment_id(spec: &ToolSpec) -> bool {
 }
 
 #[tokio::test]
+async fn search_file_is_gated_by_its_feature() {
+    let disabled = probe(|turn| {
+        set_feature(turn, Feature::SearchFile, /*enabled*/ false);
+    })
+    .await;
+    disabled.assert_registered_lacks(&["search_file"]);
+
+    let enabled = probe(|turn| {
+        set_feature(turn, Feature::SearchFile, /*enabled*/ true);
+    })
+    .await;
+    enabled.assert_registered_contains(&["search_file"]);
+}
+
+#[tokio::test]
+async fn search_file_requires_a_capable_environment() {
+    let unsupported = probe(|turn| {
+        set_feature(turn, Feature::SearchFile, /*enabled*/ true);
+        for environment in &mut turn.environments.environments {
+            if let TurnEnvironmentState::Ready(environment) = environment {
+                environment.file_search_supported = false;
+            }
+        }
+    })
+    .await;
+    unsupported.assert_registered_lacks(&["search_file"]);
+}
+
+#[tokio::test]
+async fn search_file_exposes_environment_id_for_multiple_environments() {
+    let multiple = probe(|turn| {
+        set_feature(turn, Feature::SearchFile, /*enabled*/ true);
+        duplicate_primary_environment(turn);
+    })
+    .await;
+    assert!(has_parameter(
+        multiple.visible_spec("search_file"),
+        "environment_id"
+    ));
+}
+
+#[tokio::test]
 async fn internal_guardian_sessions_exclude_optional_core_tools() {
     let (session, mut turn) = make_session_and_context().await;
     turn.session_source = SessionSource::Internal(InternalSessionSource::Guardian);
