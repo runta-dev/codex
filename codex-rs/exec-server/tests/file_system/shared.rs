@@ -8,6 +8,11 @@ use codex_exec_server::ExecServerRuntimePaths;
 use codex_exec_server::ExecutorFileSystem;
 use codex_exec_server::FILE_READ_CHUNK_SIZE;
 use codex_exec_server::FileMetadata;
+use codex_exec_server::FileSearchCaseMode;
+use codex_exec_server::FileSearchMatch;
+use codex_exec_server::FileSearchMode;
+use codex_exec_server::FileSearchOptions;
+use codex_exec_server::FileSearchOutcome;
 #[cfg(unix)]
 use codex_exec_server::LocalFileSystem;
 use codex_exec_server::ReadDirectoryEntry;
@@ -576,6 +581,65 @@ async fn file_system_walk_returns_a_bounded_tree(
 #[test_case(FileSystemImplementation::Local ; "local")]
 #[test_case(FileSystemImplementation::Remote ; "remote")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_system_search_returns_structured_matches(
+    implementation: FileSystemImplementation,
+) -> Result<()> {
+    let context = create_file_system_context(implementation).await?;
+    let file_system = context.file_system;
+
+    let tmp = TempDir::new()?;
+    let source_dir = tmp.path().join("source");
+    let nested_dir = source_dir.join("nested");
+    std::fs::create_dir_all(&nested_dir)?;
+    std::fs::write(source_dir.join("root.txt"), "needle at root\n")?;
+    std::fs::write(nested_dir.join("note.txt"), "first line\nneedle nested\n")?;
+
+    let outcome = file_system
+        .search(
+            &PathUri::from_host_native_path(&source_dir)?,
+            FileSearchOptions {
+                mode: FileSearchMode::Keyword,
+                query: Some("needle".to_string()),
+                case_mode: Some(FileSearchCaseMode::Sensitive),
+                recursive: true,
+                include: Vec::new(),
+                exclude: Vec::new(),
+                include_ignored: false,
+                max_results: 10,
+            },
+            /*sandbox*/ None,
+        )
+        .await
+        .with_context(|| format!("mode={implementation}"))?;
+    assert_eq!(
+        outcome,
+        FileSearchOutcome {
+            files: Vec::new(),
+            matches: vec![
+                FileSearchMatch {
+                    path: PathUri::from_host_native_path(nested_dir.join("note.txt"))?,
+                    line_number: 2,
+                    excerpt: "needle nested".to_string(),
+                },
+                FileSearchMatch {
+                    path: PathUri::from_host_native_path(source_dir.join("root.txt"))?,
+                    line_number: 1,
+                    excerpt: "needle at root".to_string(),
+                },
+            ],
+            skipped_binary_files: 0,
+            skipped_unreadable_entries: 0,
+            errors: Vec::new(),
+            truncated: false,
+        }
+    );
+
+    Ok(())
+}
+
+#[test_case(FileSystemImplementation::Local ; "local")]
+#[test_case(FileSystemImplementation::Remote ; "remote")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_system_walk_handles_invalid_roots_and_limits(
     implementation: FileSystemImplementation,
 ) -> Result<()> {
@@ -696,6 +760,82 @@ async fn file_system_walk_honors_read_sandbox(
             errors: Vec::new(),
             truncated: false,
         }
+    );
+
+    Ok(())
+}
+
+#[test_case(FileSystemImplementation::Local ; "local")]
+#[test_case(FileSystemImplementation::Remote ; "remote")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_system_search_honors_read_sandbox(
+    implementation: FileSystemImplementation,
+) -> Result<()> {
+    let context = create_file_system_context(implementation).await?;
+    let file_system = context.file_system;
+
+    let tmp = TempDir::new()?;
+    let source_dir = tmp.path().join("source");
+    let file_path = source_dir.join("note.txt");
+    std::fs::create_dir_all(&source_dir)?;
+    std::fs::write(&file_path, "sandbox needle\n")?;
+    let sandbox = read_only_sandbox(source_dir.clone());
+
+    let outcome = file_system
+        .search(
+            &PathUri::from_host_native_path(&source_dir)?,
+            FileSearchOptions {
+                mode: FileSearchMode::Keyword,
+                query: Some("needle".to_string()),
+                case_mode: Some(FileSearchCaseMode::Sensitive),
+                recursive: true,
+                include: Vec::new(),
+                exclude: Vec::new(),
+                include_ignored: false,
+                max_results: 10,
+            },
+            Some(&sandbox),
+        )
+        .await
+        .with_context(|| format!("mode={implementation}"))?;
+    assert_eq!(
+        outcome,
+        FileSearchOutcome {
+            files: Vec::new(),
+            matches: vec![FileSearchMatch {
+                path: PathUri::from_host_native_path(file_path)?,
+                line_number: 1,
+                excerpt: "sandbox needle".to_string(),
+            }],
+            skipped_binary_files: 0,
+            skipped_unreadable_entries: 0,
+            errors: Vec::new(),
+            truncated: false,
+        }
+    );
+
+    let denied_dir = tmp.path().join("denied");
+    std::fs::create_dir_all(&denied_dir)?;
+    std::fs::write(denied_dir.join("secret.txt"), "sandbox needle\n")?;
+    let denied = file_system
+        .search(
+            &PathUri::from_host_native_path(&denied_dir)?,
+            FileSearchOptions {
+                mode: FileSearchMode::Keyword,
+                query: Some("needle".to_string()),
+                case_mode: Some(FileSearchCaseMode::Sensitive),
+                recursive: true,
+                include: Vec::new(),
+                exclude: Vec::new(),
+                include_ignored: false,
+                max_results: 10,
+            },
+            Some(&sandbox),
+        )
+        .await;
+    assert!(
+        denied.is_err(),
+        "search outside the sandbox should fail for mode={implementation}"
     );
 
     Ok(())

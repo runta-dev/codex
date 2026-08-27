@@ -24,6 +24,7 @@ use crate::protocol::FS_OPEN_METHOD;
 use crate::protocol::FS_READ_DIRECTORY_METHOD;
 use crate::protocol::FS_READ_FILE_METHOD;
 use crate::protocol::FS_REMOVE_METHOD;
+use crate::protocol::FS_SEARCH_METHOD;
 use crate::protocol::FS_WALK_METHOD;
 use crate::protocol::FS_WRITE_FILE_METHOD;
 use crate::protocol::FsCanonicalizeParams;
@@ -41,6 +42,8 @@ use crate::protocol::FsReadFileParams;
 use crate::protocol::FsReadFileResponse;
 use crate::protocol::FsRemoveParams;
 use crate::protocol::FsRemoveResponse;
+use crate::protocol::FsSearchParams;
+use crate::protocol::FsSearchResponse;
 use crate::protocol::FsWalkParams;
 use crate::protocol::FsWalkResponse;
 use crate::protocol::FsWriteFileParams;
@@ -72,6 +75,8 @@ pub(crate) enum FsHelperRequest {
     ReadDirectory(FsReadDirectoryParams),
     #[serde(rename = "fs/walk")]
     Walk(FsWalkParams),
+    #[serde(rename = "fs/search")]
+    Search(FsSearchParams),
     #[serde(rename = "fs/remove")]
     Remove(FsRemoveParams),
     #[serde(rename = "fs/copy")]
@@ -117,6 +122,8 @@ pub(crate) enum FsHelperPayload {
     ReadDirectory(FsReadDirectoryResponse),
     #[serde(rename = "fs/walk")]
     Walk(FsWalkResponse),
+    #[serde(rename = "fs/search")]
+    Search(FsSearchResponse),
     #[serde(rename = "fs/remove")]
     Remove(FsRemoveResponse),
     #[serde(rename = "fs/copy")]
@@ -135,6 +142,7 @@ impl FsHelperPayload {
             Self::Canonicalize(_) => FS_CANONICALIZE_METHOD,
             Self::ReadDirectory(_) => FS_READ_DIRECTORY_METHOD,
             Self::Walk(_) => FS_WALK_METHOD,
+            Self::Search(_) => FS_SEARCH_METHOD,
             Self::Remove(_) => FS_REMOVE_METHOD,
             Self::Copy(_) => FS_COPY_METHOD,
         }
@@ -214,6 +222,13 @@ impl FsHelperPayload {
         match self {
             Self::Walk(response) => Ok(response),
             other => Err(unexpected_response(FS_WALK_METHOD, other.operation())),
+        }
+    }
+
+    pub(crate) fn expect_search(self) -> Result<FsSearchResponse, JSONRPCErrorError> {
+        match self {
+            Self::Search(response) => Ok(response),
+            other => Err(unexpected_response(FS_SEARCH_METHOD, other.operation())),
         }
     }
 
@@ -353,6 +368,13 @@ pub(crate) async fn run_direct_request(
                 .await
                 .map_err(map_fs_error)?;
             Ok(FsHelperPayload::Walk(outcome))
+        }
+        FsHelperRequest::Search(params) => {
+            let outcome = file_system
+                .search(&params.path, params.options, /*sandbox*/ None)
+                .await
+                .map_err(map_fs_error)?;
+            Ok(FsHelperPayload::Search(outcome))
         }
         FsHelperRequest::Remove(params) => {
             file_system

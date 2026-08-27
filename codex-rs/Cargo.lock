@@ -3027,6 +3027,7 @@ dependencies = [
  "codex-config",
  "codex-exec-server-protocol",
  "codex-exec-server-test-support",
+ "codex-file-search",
  "codex-file-system",
  "codex-http-client",
  "codex-network-proxy",

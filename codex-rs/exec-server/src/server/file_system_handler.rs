@@ -40,6 +40,8 @@ use crate::protocol::FsReadFileParams;
 use crate::protocol::FsReadFileResponse;
 use crate::protocol::FsRemoveParams;
 use crate::protocol::FsRemoveResponse;
+use crate::protocol::FsSearchParams;
+use crate::protocol::FsSearchResponse;
 use crate::protocol::FsWalkParams;
 use crate::protocol::FsWalkResponse;
 use crate::protocol::FsWriteFileParams;
@@ -290,6 +292,16 @@ impl FileSystemHandler {
     ) -> Result<FsWalkResponse, JSONRPCErrorError> {
         self.file_system
             .walk(&params.path, params.options, params.sandbox.as_ref())
+            .await
+            .map_err(map_fs_error)
+    }
+
+    pub(crate) async fn search(
+        &self,
+        params: FsSearchParams,
+    ) -> Result<FsSearchResponse, JSONRPCErrorError> {
+        self.file_system
+            .search(&params.path, params.options, params.sandbox.as_ref())
             .await
             .map_err(map_fs_error)
     }

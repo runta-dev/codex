@@ -47,6 +47,8 @@ use crate::protocol::FsReadFileParams;
 use crate::protocol::FsReadFileResponse;
 use crate::protocol::FsRemoveParams;
 use crate::protocol::FsRemoveResponse;
+use crate::protocol::FsSearchParams;
+use crate::protocol::FsSearchResponse;
 use crate::protocol::FsWalkParams;
 use crate::protocol::FsWalkResponse;
 use crate::protocol::FsWriteFileParams;
@@ -365,6 +367,14 @@ impl ExecServerHandler {
     ) -> Result<FsWalkResponse, JSONRPCErrorError> {
         self.require_initialized_for("filesystem")?;
         self.file_system.walk(params).await
+    }
+
+    pub(crate) async fn fs_search(
+        &self,
+        params: FsSearchParams,
+    ) -> Result<FsSearchResponse, JSONRPCErrorError> {
+        self.require_initialized_for("filesystem")?;
+        self.file_system.search(params).await
     }
 
     pub(crate) async fn fs_remove(

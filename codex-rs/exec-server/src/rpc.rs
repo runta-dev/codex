@@ -24,6 +24,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::SemaphorePermit;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -64,6 +65,33 @@ type NotificationRoute<S> =
 enum RpcCallTimeout {
     None,
     After(Duration),
+}
+
+struct CancelRequestOnDrop {
+    write_tx: mpsc::Sender<JSONRPCMessage>,
+    notification: Option<JSONRPCMessage>,
+}
+
+impl CancelRequestOnDrop {
+    fn disarm(&mut self) {
+        self.notification = None;
+    }
+}
+
+impl Drop for CancelRequestOnDrop {
+    fn drop(&mut self) {
+        let Some(notification) = self.notification.take() else {
+            return;
+        };
+        if let Err(TrySendError::Full(notification)) = self.write_tx.try_send(notification)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let write_tx = self.write_tx.clone();
+            runtime.spawn(async move {
+                let _ = write_tx.send(notification).await;
+            });
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -531,7 +559,23 @@ impl RpcClient {
         T: DeserializeOwned,
     {
         let _call_slot = self.acquire_regular_call_slot()?;
-        self.call_inner(method, params, RpcCallTimeout::None).await
+        self.call_inner(method, params, RpcCallTimeout::None, None)
+            .await
+    }
+
+    pub(crate) async fn call_cancellable<P, T>(
+        &self,
+        method: &str,
+        params: &P,
+        cancel_method: &'static str,
+    ) -> Result<T, RpcCallError>
+    where
+        P: Serialize,
+        T: DeserializeOwned,
+    {
+        let _call_slot = self.acquire_regular_call_slot()?;
+        self.call_inner(method, params, RpcCallTimeout::None, Some(cancel_method))
+            .await
     }
 
     pub(crate) async fn call_with_timeout<P, T>(
@@ -545,7 +589,7 @@ impl RpcClient {
         T: DeserializeOwned,
     {
         let _call_slot = self.acquire_regular_call_slot()?;
-        self.call_inner(method, params, RpcCallTimeout::After(call_timeout))
+        self.call_inner(method, params, RpcCallTimeout::After(call_timeout), None)
             .await
     }
 
@@ -578,7 +622,8 @@ impl RpcClient {
                 }
             },
         };
-        self.call_inner(method, params, RpcCallTimeout::None).await
+        self.call_inner(method, params, RpcCallTimeout::None, None)
+            .await
     }
 
     async fn call_inner<P, T>(
@@ -586,6 +631,7 @@ impl RpcClient {
         method: &str,
         params: &P,
         call_timeout: RpcCallTimeout,
+        cancel_method: Option<&'static str>,
     ) -> Result<T, RpcCallError>
     where
         P: Serialize,
@@ -627,6 +673,14 @@ impl RpcClient {
             return Err(RpcCallError::Closed);
         }
 
+        let mut cancel_on_drop = cancel_method.map(|method| CancelRequestOnDrop {
+            write_tx: self.write_tx.clone(),
+            notification: Some(JSONRPCMessage::Notification(JSONRPCNotification {
+                method: method.to_string(),
+                params: Some(serde_json::json!({ "requestId": request_id.clone() })),
+            })),
+        });
+
         // Do not race in-flight requests directly against the transport-close
         // watch value. The connection reader receives JSON-RPC messages and
         // the terminal disconnect event on one ordered queue, then drains any
@@ -646,6 +700,9 @@ impl RpcClient {
                 }
             },
         };
+        if let Some(cancel_on_drop) = &mut cancel_on_drop {
+            cancel_on_drop.disarm();
+        }
         let result: Result<Value, RpcCallError> = response.map_err(|_| RpcCallError::Closed)?;
         let response = match result {
             Ok(response) => response,
@@ -1075,6 +1132,41 @@ mod tests {
         )
         .await;
         assert_eq!(call.await.expect("RPC response"), expected);
+    }
+
+    #[tokio::test]
+    async fn dropping_cancellable_call_sends_request_id_notification() {
+        let (client_stdin, server_reader) = tokio::io::duplex(4096);
+        let (_server_writer, client_stdout) = tokio::io::duplex(4096);
+        let connection =
+            JsonRpcConnection::from_stdio(client_stdout, client_stdin, "test-rpc".to_string());
+        let (client, _events_rx) = RpcClient::new(connection);
+        let mut lines = BufReader::new(server_reader).lines();
+
+        let params = serde_json::json!({});
+        let mut call = Box::pin(client.call_cancellable::<_, serde_json::Value>(
+            "fs/search",
+            &params,
+            "fs/searchCancel",
+        ));
+        assert!(futures::poll!(call.as_mut()).is_pending());
+        let request = match read_jsonrpc_line(&mut lines).await {
+            JSONRPCMessage::Request(request) => request,
+            other => panic!("expected JSON-RPC request, got {other:?}"),
+        };
+
+        drop(call);
+        let cancellation = match read_jsonrpc_line(&mut lines).await {
+            JSONRPCMessage::Notification(notification) => notification,
+            other => panic!("expected JSON-RPC notification, got {other:?}"),
+        };
+        assert_eq!(
+            cancellation,
+            JSONRPCNotification {
+                method: "fs/searchCancel".to_string(),
+                params: Some(serde_json::json!({ "requestId": request.id })),
+            }
+        );
     }
 
     #[tokio::test]

@@ -1,7 +1,10 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use codex_exec_server_protocol::JSONRPCMessage;
+use codex_exec_server_protocol::JSONRPCNotification;
 use codex_exec_server_protocol::JSONRPCRequest;
 use codex_exec_server_protocol::RequestId;
 use codex_http_client::HttpClientFactory;
@@ -37,6 +40,14 @@ use crate::rpc::RpcServerOutboundMessage;
 use crate::server::ExecServerHandler;
 use crate::server::session_registry::SessionRegistry;
 use crate::telemetry::ExecServerTelemetry;
+
+struct DropNotifier(Arc<Notify>);
+
+impl Drop for DropNotifier {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
 
 /// Public limits reject values that cannot safely enable semaphore-backed concurrency.
 #[test]
@@ -76,6 +87,170 @@ fn request_dispatch_mode_parses_bounded_concurrency() {
         panic!("expected concurrent request dispatch");
     };
     assert_eq!(max_concurrent_requests.get(), Semaphore::MAX_PERMITS);
+}
+
+#[tokio::test]
+async fn search_cancellation_drops_the_in_flight_route() {
+    let metrics = MetricsClient::new(MetricsConfig::in_memory(
+        "test",
+        "codex-exec-server",
+        env!("CARGO_PKG_VERSION"),
+        InMemoryMetricExporter::default(),
+    ))
+    .expect("metrics client");
+    let telemetry = ExecServerTelemetry::new(metrics.clone());
+    let (outgoing_tx, mut outgoing_rx) = mpsc::channel(/*buffer*/ 1);
+    let notifications = RpcNotificationSender::new(outgoing_tx.clone());
+    let requests = notifications.request_sender();
+    let handler = Arc::new(ExecServerHandler::new(
+        SessionRegistry::new(telemetry.clone()),
+        notifications,
+        ExecServerRuntimePaths::new(
+            std::env::current_exe().expect("current executable"),
+            /*codex_linux_sandbox_exe*/ None,
+        )
+        .expect("runtime paths"),
+        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+    ));
+    let dropped = Arc::new(Notify::new());
+    let dropped_by_route = Arc::clone(&dropped);
+    let started = Arc::new(Notify::new());
+    let started_by_route = Arc::clone(&started);
+    let started_count = Arc::new(AtomicUsize::new(0));
+    let started_count_by_route = Arc::clone(&started_count);
+    let mut router = RpcRouter::new();
+    router.request(
+        crate::protocol::FS_SEARCH_METHOD,
+        move |_handler: Arc<ExecServerHandler>, _params: serde_json::Value| {
+            let drop_notifier = DropNotifier(Arc::clone(&dropped_by_route));
+            let started = Arc::clone(&started_by_route);
+            let started_count = Arc::clone(&started_count_by_route);
+            async move {
+                let _drop_notifier = drop_notifier;
+                started_count.fetch_add(1, Ordering::SeqCst);
+                started.notify_one();
+                std::future::pending::<Result<(), codex_exec_server_protocol::JSONRPCErrorError>>()
+                    .await
+            }
+        },
+    );
+    let (_disconnected_tx, disconnected_rx) = watch::channel(/*init*/ false);
+    let mut dispatcher = RequestDispatcher::new(
+        Arc::new(router),
+        handler,
+        outgoing_tx,
+        disconnected_rx,
+        requests,
+        telemetry,
+        RequestDispatchMode::Inline,
+    );
+    dispatcher.initialized = true;
+    let request_id = RequestId::Integer(7);
+    let JsonRpcConnectionEvent::QueuedRequest {
+        request,
+        request_span,
+        queued_at,
+    } = JsonRpcConnectionEvent::message(JSONRPCMessage::Request(JSONRPCRequest {
+        id: request_id.clone(),
+        method: crate::protocol::FS_SEARCH_METHOD.to_string(),
+        params: Some(serde_json::json!({})),
+        trace: None,
+    }))
+    else {
+        panic!("requests should be queued");
+    };
+    assert!(matches!(
+        dispatcher
+            .dispatch_request(request, request_span, queued_at)
+            .await,
+        RequestTaskResult::Completed
+    ));
+    timeout(Duration::from_secs(1), started.notified())
+        .await
+        .expect("first search should start");
+
+    let second_request_id = RequestId::Integer(8);
+    let JsonRpcConnectionEvent::QueuedRequest {
+        request,
+        request_span,
+        queued_at,
+    } = JsonRpcConnectionEvent::message(JSONRPCMessage::Request(JSONRPCRequest {
+        id: second_request_id.clone(),
+        method: crate::protocol::FS_SEARCH_METHOD.to_string(),
+        params: Some(serde_json::json!({})),
+        trace: None,
+    }))
+    else {
+        panic!("requests should be queued");
+    };
+    assert!(matches!(
+        dispatcher
+            .dispatch_request(request, request_span, queued_at)
+            .await,
+        RequestTaskResult::Completed
+    ));
+    tokio::task::yield_now().await;
+    assert_eq!(started_count.load(Ordering::SeqCst), 1);
+
+    assert!(matches!(
+        dispatcher
+            .handle_notification(JSONRPCNotification {
+                method: crate::protocol::FS_SEARCH_CANCEL_METHOD.to_string(),
+                params: Some(serde_json::json!({ "requestId": request_id })),
+            })
+            .await,
+        RequestTaskResult::Completed
+    ));
+    assert!(matches!(
+        dispatcher.join_next().await,
+        RequestTaskResult::Completed
+    ));
+    timeout(Duration::from_secs(1), dropped.notified())
+        .await
+        .expect("cancellation should drop the route future");
+    assert!(matches!(
+        outgoing_rx.recv().await,
+        Some(RpcServerOutboundMessage::Error {
+            request_id: RequestId::Integer(7),
+            ..
+        })
+    ));
+    timeout(Duration::from_secs(1), started.notified())
+        .await
+        .expect("second search should start after cancellation");
+    assert_eq!(started_count.load(Ordering::SeqCst), 2);
+
+    assert!(matches!(
+        dispatcher
+            .handle_notification(JSONRPCNotification {
+                method: crate::protocol::FS_SEARCH_CANCEL_METHOD.to_string(),
+                params: Some(serde_json::json!({ "requestId": second_request_id })),
+            })
+            .await,
+        RequestTaskResult::Completed
+    ));
+    assert!(matches!(
+        dispatcher.join_next().await,
+        RequestTaskResult::Completed
+    ));
+    timeout(Duration::from_secs(1), dropped.notified())
+        .await
+        .expect("second cancellation should drop the route future");
+    assert!(matches!(
+        outgoing_rx.recv().await,
+        Some(RpcServerOutboundMessage::Error {
+            request_id: RequestId::Integer(8),
+            ..
+        })
+    ));
+    assert!(
+        dispatcher
+            .cancellable_requests
+            .lock()
+            .expect("cancellable request lock")
+            .is_empty()
+    );
+    metrics.shutdown().expect("shutdown metrics");
 }
 
 /// End-to-end request spans retain the wire method and inbound trace with bounded names.

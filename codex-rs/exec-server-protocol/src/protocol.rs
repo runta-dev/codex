@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+pub use codex_file_system::FileSearchOptions;
+pub use codex_file_system::FileSearchOutcome;
 use codex_file_system::FileSystemSandboxContext;
 pub use codex_file_system::WalkOptions;
 pub use codex_file_system::WalkOutcome;
@@ -15,6 +17,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::ProcessId;
+use crate::rpc::RequestId;
 
 pub const INITIALIZE_METHOD: &str = "initialize";
 pub const INITIALIZED_METHOD: &str = "initialized";
@@ -38,6 +41,8 @@ pub const FS_GET_METADATA_METHOD: &str = "fs/getMetadata";
 pub const FS_CANONICALIZE_METHOD: &str = "fs/canonicalize";
 pub const FS_READ_DIRECTORY_METHOD: &str = "fs/readDirectory";
 pub const FS_WALK_METHOD: &str = "fs/walk";
+pub const FS_SEARCH_METHOD: &str = "fs/search";
+pub const FS_SEARCH_CANCEL_METHOD: &str = "fs/searchCancel";
 pub const FS_REMOVE_METHOD: &str = "fs/remove";
 pub const FS_COPY_METHOD: &str = "fs/copy";
 /// Discovers capability manifests below selected roots using executor-local filesystem access.
@@ -128,6 +133,9 @@ pub struct EnvironmentCapabilities {
     /// Whether filesystem streams can use the requested platform sandbox.
     #[serde(default)]
     pub sandboxed_file_streaming: bool,
+    /// Whether this executor supports bounded filesystem content search.
+    #[serde(default)]
+    pub file_search: bool,
     /// Whether shell state can be cached and restored entirely inside the executor.
     #[serde(default)]
     pub shell_snapshot_v2: bool,
@@ -217,6 +225,7 @@ impl EnvironmentInfo {
                 environment_config_read: true,
                 http_header_env_vars: true,
                 sandboxed_file_streaming: true,
+                file_search: true,
                 shell_snapshot_v2: cfg!(unix),
             },
         }
@@ -553,6 +562,22 @@ pub type FsWalkResponse = WalkOutcome;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FsSearchParams {
+    pub path: PathUri,
+    pub options: FileSearchOptions,
+    pub sandbox: Option<FileSystemSandboxContext>,
+}
+
+pub type FsSearchResponse = FileSearchOutcome;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsSearchCancelParams {
+    pub request_id: RequestId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FsRemoveParams {
     pub path: PathUri,
     pub recursive: Option<bool>,
@@ -867,10 +892,12 @@ mod tests {
     use super::ExecParams;
     use super::ExecResponse;
     use super::FsReadFileParams;
+    use super::FsSearchParams;
     use super::HttpRequestParams;
     use super::ProcessId;
     use super::ProcessSandboxType;
     use super::ShellInfo;
+    use codex_file_system::FileSearchOptions;
     use codex_file_system::FileSystemSandboxContext;
     use codex_network_proxy::ManagedNetworkSandboxContext;
     use codex_network_proxy::NetworkProxyAuditMetadata;
@@ -996,8 +1023,45 @@ mod tests {
                 environment_config_read: false,
                 http_header_env_vars: false,
                 sandboxed_file_streaming: false,
+                file_search: false,
                 shell_snapshot_v2: false,
             }
+        );
+    }
+
+    #[test]
+    fn file_search_params_use_path_uris_and_camel_case_options() {
+        let params = FsSearchParams {
+            path: PathUri::parse("file:///workspace").expect("path URI"),
+            options: FileSearchOptions {
+                mode: codex_file_system::FileSearchMode::Keyword,
+                query: Some("needle".to_string()),
+                case_mode: Some(codex_file_system::FileSearchCaseMode::Sensitive),
+                recursive: true,
+                include: vec!["*.rs".to_string()],
+                exclude: Vec::new(),
+                include_ignored: false,
+                max_results: 100,
+            },
+            sandbox: None,
+        };
+
+        assert_eq!(
+            serde_json::to_value(params).expect("serialize search params"),
+            serde_json::json!({
+                "path": "file:///workspace",
+                "options": {
+                    "mode": "keyword",
+                    "query": "needle",
+                    "caseMode": "sensitive",
+                    "recursive": true,
+                    "include": ["*.rs"],
+                    "exclude": [],
+                    "includeIgnored": false,
+                    "maxResults": 100
+                },
+                "sandbox": null
+            })
         );
     }
 
@@ -1013,6 +1077,7 @@ mod tests {
                 "environmentConfigRead": false,
                 "httpHeaderEnvVars": false,
                 "sandboxedFileStreaming": false,
+                "fileSearch": false,
                 "shellSnapshotV2": false,
             },
         });
