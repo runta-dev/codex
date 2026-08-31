@@ -1,12 +1,16 @@
 use codex_exec_server::FileSearchMatch;
 use codex_exec_server::FileSearchOutcome;
+use codex_utils_output_truncation::TruncationPolicy;
+use codex_utils_output_truncation::approx_bytes_for_tokens;
+use codex_utils_output_truncation::approx_token_count;
+use codex_utils_output_truncation::truncate_text;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 use std::collections::BTreeMap;
 
-const MAX_OUTPUT_BYTES: usize = 8 * 1024;
+const MAX_OUTPUT_TOKENS: usize = 10_000;
 const TRUNCATION_MARKER: &str =
-    "\n[output truncated at 8 KiB; narrow the search or raise specificity]\n";
+    "\n[output truncated at 10K tokens; narrow the search or raise specificity]\n";
 
 #[derive(Default)]
 struct TreeNode {
@@ -39,11 +43,15 @@ pub(crate) fn format_search_file_output(root: &PathUri, outcome: &FileSearchOutc
         output.push_str(&root.inferred_native_path_string());
         output.push_str(".\n");
     } else {
-        output.push_str(&root.inferred_native_path_string());
-        output.push(match root.infer_path_convention() {
+        let root_path = root.inferred_native_path_string();
+        let separator = match root.infer_path_convention() {
             Some(PathConvention::Windows) => '\\',
             Some(PathConvention::Posix) | None => '/',
-        });
+        };
+        output.push_str(&root_path);
+        if !root_path.ends_with(separator) {
+            output.push(separator);
+        }
         output.push('\n');
         render_node(&tree, 1, &mut output);
     }
@@ -103,20 +111,45 @@ fn insert_file(
 }
 
 fn render_node(node: &TreeNode, depth: usize, output: &mut String) {
-    for (directory, child) in &node.directories {
-        let (collapsed, child) = collapse_directory(directory, child);
-        push_indent(output, depth);
-        output.push_str(&collapsed);
-        output.push_str("/\n");
-        render_node(child, depth + 1, output);
-    }
-    for (file, matches) in &node.files {
-        push_indent(output, depth);
-        output.push_str(file);
-        output.push('\n');
-        for (line_number, excerpt) in matches {
-            push_indent(output, depth + 1);
-            output.push_str(&format!("{line_number}: {excerpt}\n"));
+    let mut directories = node.directories.iter().collect::<Vec<_>>();
+    directories.sort_by(|(left, _), (right, _)| {
+        left.bytes()
+            .chain(std::iter::once(b'/'))
+            .cmp(right.bytes().chain(std::iter::once(b'/')))
+    });
+    let mut directories = directories.into_iter().peekable();
+    let mut files = node.files.iter().peekable();
+    while directories.peek().is_some() || files.peek().is_some() {
+        let render_directory = match (directories.peek(), files.peek()) {
+            (Some((directory, _)), Some((file, _))) => directory
+                .bytes()
+                .chain(std::iter::once(b'/'))
+                .cmp(file.bytes())
+                .is_le(),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if render_directory {
+            let Some((directory, child)) = directories.next() else {
+                unreachable!("directory iterator was checked above");
+            };
+            let (collapsed, child) = collapse_directory(directory, child);
+            push_indent(output, depth);
+            output.push_str(&collapsed);
+            output.push_str("/\n");
+            render_node(child, depth + 1, output);
+        } else {
+            let Some((file, matches)) = files.next() else {
+                unreachable!("file iterator was checked above");
+            };
+            push_indent(output, depth);
+            output.push_str(file);
+            output.push('\n');
+            for (line_number, excerpt) in matches {
+                push_indent(output, depth + 1);
+                output.push_str(&format!("{line_number}: {excerpt}\n"));
+            }
         }
     }
 }
@@ -141,15 +174,20 @@ fn push_indent(output: &mut String, depth: usize) {
 }
 
 fn truncate_search_file_output(mut output: String) -> String {
-    if output.len() <= MAX_OUTPUT_BYTES {
+    if approx_token_count(&output) <= MAX_OUTPUT_TOKENS {
         return output;
     }
-    let keep = MAX_OUTPUT_BYTES - TRUNCATION_MARKER.len();
-    let mut boundary = keep;
-    while !output.is_char_boundary(boundary) {
-        boundary -= 1;
+    let content_token_budget =
+        MAX_OUTPUT_TOKENS.saturating_sub(approx_token_count(TRUNCATION_MARKER));
+    output = truncate_text(&output, TruncationPolicy::Tokens(content_token_budget));
+    let content_byte_budget = approx_bytes_for_tokens(content_token_budget);
+    if output.len() > content_byte_budget {
+        let mut boundary = content_byte_budget;
+        while !output.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        output.truncate(boundary);
     }
-    output.truncate(boundary);
     output.push_str(TRUNCATION_MARKER);
     output
 }

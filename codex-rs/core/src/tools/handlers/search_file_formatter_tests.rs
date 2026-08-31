@@ -33,6 +33,42 @@ fn groups_common_path_prefixes_and_matching_lines() {
 }
 
 #[test]
+fn sorts_interleaved_files_and_directories_by_relative_path() {
+    let root = root();
+    let outcome = FileSearchOutcome {
+        files: vec![
+            root.join("a.txt").expect("path URI"),
+            root.join("a/b.txt").expect("nested path URI"),
+            root.join("a0.txt").expect("path URI"),
+        ],
+        ..Default::default()
+    };
+
+    assert_eq!(
+        format_search_file_output(&root, &outcome),
+        "/repo/\n  a.txt\n  a/\n    b.txt\n  a0.txt\n"
+    );
+}
+
+#[test]
+fn sorts_directory_names_by_their_normalized_path_prefix() {
+    let root = root();
+    let outcome = FileSearchOutcome {
+        files: vec![
+            root.join("a/b.txt").expect("nested path URI"),
+            root.join("a./b.txt").expect("nested path URI"),
+            root.join("a0/b.txt").expect("nested path URI"),
+        ],
+        ..Default::default()
+    };
+
+    assert_eq!(
+        format_search_file_output(&root, &outcome),
+        "/repo/\n  a./\n    b.txt\n  a/\n    b.txt\n  a0/\n    b.txt\n"
+    );
+}
+
+#[test]
 fn groups_windows_path_prefixes() {
     let root = PathUri::parse("file:///C:/repo").expect("path URI");
     let outcome = FileSearchOutcome {
@@ -46,6 +82,31 @@ fn groups_windows_path_prefixes() {
     assert_eq!(
         format_search_file_output(&root, &outcome),
         "C:\\repo\\\n  src/core/\n    a.rs\n    b.rs\n"
+    );
+}
+
+#[test]
+fn does_not_duplicate_posix_root_separator() {
+    let root = PathUri::parse("file:///").expect("path URI");
+    let outcome = FileSearchOutcome {
+        files: vec![root.join("a.txt").expect("path URI")],
+        ..Default::default()
+    };
+
+    assert_eq!(format_search_file_output(&root, &outcome), "/\n  a.txt\n");
+}
+
+#[test]
+fn does_not_duplicate_windows_root_separator() {
+    let root = PathUri::parse("file:///C:/").expect("path URI");
+    let outcome = FileSearchOutcome {
+        files: vec![root.join(r"a.txt").expect("path URI")],
+        ..Default::default()
+    };
+
+    assert_eq!(
+        format_search_file_output(&root, &outcome),
+        "C:\\\n  a.txt\n"
     );
 }
 
@@ -77,21 +138,21 @@ fn enforces_model_safe_output_limit() {
             .map(|line_number| FileSearchMatch {
                 path: root.join("large.rs").expect("path URI"),
                 line_number,
-                excerpt: "x".repeat(300),
+                excerpt: "🦀".repeat(300),
             })
             .collect(),
         ..Default::default()
     };
 
     let output = format_search_file_output(&root, &outcome);
-    assert!(output.len() <= MAX_OUTPUT_BYTES);
+    assert!(approx_token_count(&output) <= MAX_OUTPUT_TOKENS);
     assert!(output.ends_with(TRUNCATION_MARKER));
 }
 
 #[test]
 fn enforces_model_safe_error_limit() {
-    let output = format_search_file_error("x".repeat(MAX_OUTPUT_BYTES * 2));
+    let output = format_search_file_error("🦀".repeat(MAX_OUTPUT_TOKENS + 1));
 
-    assert!(output.len() <= MAX_OUTPUT_BYTES);
+    assert!(approx_token_count(&output) <= MAX_OUTPUT_TOKENS);
     assert!(output.ends_with(TRUNCATION_MARKER));
 }

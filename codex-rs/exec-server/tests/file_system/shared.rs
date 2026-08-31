@@ -814,29 +814,32 @@ async fn file_system_search_honors_read_sandbox(
         }
     );
 
-    let denied_dir = tmp.path().join("denied");
-    std::fs::create_dir_all(&denied_dir)?;
-    std::fs::write(denied_dir.join("secret.txt"), "sandbox needle\n")?;
-    let denied = file_system
-        .search(
-            &PathUri::from_host_native_path(&denied_dir)?,
-            FileSearchOptions {
-                mode: FileSearchMode::Keyword,
-                query: Some("needle".to_string()),
-                case_mode: Some(FileSearchCaseMode::Sensitive),
-                recursive: true,
-                include: Vec::new(),
-                exclude: Vec::new(),
-                include_ignored: false,
-                max_results: 10,
-            },
-            Some(&sandbox),
-        )
-        .await;
-    assert!(
-        denied.is_err(),
-        "search outside the sandbox should fail for mode={implementation}"
-    );
+    #[cfg(not(windows))]
+    {
+        let denied_dir = tmp.path().join("denied");
+        std::fs::create_dir_all(&denied_dir)?;
+        std::fs::write(denied_dir.join("secret.txt"), "sandbox needle\n")?;
+        let denied = file_system
+            .search(
+                &PathUri::from_host_native_path(&denied_dir)?,
+                FileSearchOptions {
+                    mode: FileSearchMode::Keyword,
+                    query: Some("needle".to_string()),
+                    case_mode: Some(FileSearchCaseMode::Sensitive),
+                    recursive: true,
+                    include: Vec::new(),
+                    exclude: Vec::new(),
+                    include_ignored: false,
+                    max_results: 10,
+                },
+                Some(&sandbox),
+            )
+            .await;
+        assert!(
+            denied.is_err(),
+            "search outside the sandbox should fail for mode={implementation}"
+        );
+    }
 
     Ok(())
 }

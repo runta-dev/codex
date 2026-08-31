@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::num::ParseIntError;
 use std::str::FromStr;
@@ -13,6 +14,7 @@ use codex_exec_server_protocol::JSONRPCResponse;
 use codex_exec_server_protocol::RequestId;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -47,7 +49,7 @@ pub(super) struct RequestDispatcher {
     requests: RpcServerRequestSender,
     telemetry: ExecServerTelemetry,
     lanes: Option<RequestLanes>,
-    inline_lane: Arc<Semaphore>,
+    inline_tail: Option<oneshot::Receiver<()>>,
     tasks: JoinSet<RequestTaskResult>,
     cancellable_requests: Arc<StdMutex<HashMap<RequestId, CancellationToken>>>,
     initialized: bool,
@@ -95,7 +97,7 @@ impl RequestDispatcher {
             requests,
             telemetry,
             lanes,
-            inline_lane: Arc::new(Semaphore::new(1)),
+            inline_tail: None,
             tasks: JoinSet::new(),
             cancellable_requests: Arc::new(StdMutex::new(HashMap::new())),
             initialized: false,
@@ -225,30 +227,34 @@ impl RequestDispatcher {
         let started_at = Instant::now();
         let Some((method, route)) = self.router.request_route(request.method.as_str()) else {
             let method = "unknown";
-            self.telemetry
-                .request_queue_completed(method, queued_at.elapsed());
             request_span.record("otel.name", method);
-            if self
-                .outgoing_tx
-                .send(RpcServerOutboundMessage::Error {
-                    request_id: request.id,
-                    error: method_not_found(format!(
-                        "exec-server stub does not implement `{}` yet",
-                        request.method
-                    )),
-                })
-                .await
-                .is_err()
-            {
-                request_span.record("result", "disconnected");
-                self.telemetry
-                    .request_completed(method, "disconnected", started_at.elapsed());
-                return RequestTaskResult::ConnectionClosed;
+            let outgoing_tx = self.outgoing_tx.clone();
+            let telemetry = self.telemetry.clone();
+            let task = async move {
+                telemetry.request_queue_completed(method, queued_at.elapsed());
+                if outgoing_tx
+                    .send(RpcServerOutboundMessage::Error {
+                        request_id: request.id,
+                        error: method_not_found(format!(
+                            "exec-server stub does not implement `{}` yet",
+                            request.method
+                        )),
+                    })
+                    .await
+                    .is_err()
+                {
+                    request_span.record("result", "disconnected");
+                    telemetry.request_completed(method, "disconnected", started_at.elapsed());
+                    return RequestTaskResult::ConnectionClosed;
+                }
+                request_span.record("result", "error");
+                telemetry.request_completed(method, "error", started_at.elapsed());
+                RequestTaskResult::Completed
+            };
+            if self.lanes.is_none() && self.initialized {
+                return self.spawn_inline_task(task);
             }
-            request_span.record("result", "error");
-            self.telemetry
-                .request_completed(method, "error", started_at.elapsed());
-            return RequestTaskResult::Completed;
+            return task.await;
         };
 
         request_span.record("otel.name", method);
@@ -315,17 +321,10 @@ impl RequestDispatcher {
 
         let Some(RequestLanes { ordinary, control }) = &self.lanes else {
             // Finish the handshake before queued requests can observe session state.
-            if method == INITIALIZE_METHOD || !self.initialized {
+            if !self.initialized {
                 return task.await;
             }
-            let admission = Arc::clone(&self.inline_lane);
-            self.tasks.spawn(async move {
-                let Ok(_permit) = admission.acquire_owned().await else {
-                    return RequestTaskResult::ConnectionClosed;
-                };
-                task.await
-            });
-            return RequestTaskResult::Completed;
+            return self.spawn_inline_task(task);
         };
         // Finish the handshake before concurrent requests can observe session state.
         if method == INITIALIZE_METHOD || !self.initialized {
@@ -352,6 +351,24 @@ impl RequestDispatcher {
                 return RequestTaskResult::ConnectionClosed;
             };
             task.await
+        });
+        RequestTaskResult::Completed
+    }
+
+    fn spawn_inline_task(
+        &mut self,
+        task: impl Future<Output = RequestTaskResult> + Send + 'static,
+    ) -> RequestTaskResult {
+        let predecessor = self.inline_tail.take();
+        let (completion_tx, completion_rx) = oneshot::channel();
+        self.inline_tail = Some(completion_rx);
+        self.tasks.spawn(async move {
+            if let Some(predecessor) = predecessor {
+                let _ = predecessor.await;
+            }
+            let result = task.await;
+            let _ = completion_tx.send(());
+            result
         });
         RequestTaskResult::Completed
     }

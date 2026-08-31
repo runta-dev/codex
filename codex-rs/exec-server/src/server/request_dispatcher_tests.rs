@@ -120,6 +120,12 @@ async fn search_cancellation_drops_the_in_flight_route() {
     let started_count_by_route = Arc::clone(&started_count);
     let mut router = RpcRouter::new();
     router.request(
+        crate::protocol::INITIALIZE_METHOD,
+        |_handler: Arc<ExecServerHandler>, _params: serde_json::Value| async {
+            Ok::<_, codex_exec_server_protocol::JSONRPCErrorError>(())
+        },
+    );
+    router.request(
         crate::protocol::FS_SEARCH_METHOD,
         move |_handler: Arc<ExecServerHandler>, _params: serde_json::Value| {
             let drop_notifier = DropNotifier(Arc::clone(&dropped_by_route));
@@ -165,9 +171,6 @@ async fn search_cancellation_drops_the_in_flight_route() {
             .await,
         RequestTaskResult::Completed
     ));
-    timeout(Duration::from_secs(1), started.notified())
-        .await
-        .expect("first search should start");
 
     let second_request_id = RequestId::Integer(8);
     let JsonRpcConnectionEvent::QueuedRequest {
@@ -189,8 +192,53 @@ async fn search_cancellation_drops_the_in_flight_route() {
             .await,
         RequestTaskResult::Completed
     ));
+    let JsonRpcConnectionEvent::QueuedRequest {
+        request,
+        request_span,
+        queued_at,
+    } = JsonRpcConnectionEvent::message(JSONRPCMessage::Request(JSONRPCRequest {
+        id: RequestId::Integer(9),
+        method: "unknown/method".to_string(),
+        params: None,
+        trace: None,
+    }))
+    else {
+        panic!("requests should be queued");
+    };
+    assert!(matches!(
+        dispatcher
+            .dispatch_request(request, request_span, queued_at)
+            .await,
+        RequestTaskResult::Completed
+    ));
+    let JsonRpcConnectionEvent::QueuedRequest {
+        request,
+        request_span,
+        queued_at,
+    } = JsonRpcConnectionEvent::message(JSONRPCMessage::Request(JSONRPCRequest {
+        id: RequestId::Integer(10),
+        method: crate::protocol::INITIALIZE_METHOD.to_string(),
+        params: Some(serde_json::json!({})),
+        trace: None,
+    }))
+    else {
+        panic!("requests should be queued");
+    };
+    assert!(matches!(
+        dispatcher
+            .dispatch_request(request, request_span, queued_at)
+            .await,
+        RequestTaskResult::Completed
+    ));
+    timeout(Duration::from_secs(1), started.notified())
+        .await
+        .expect("first search should start before queued searches");
     tokio::task::yield_now().await;
     assert_eq!(started_count.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        outgoing_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
 
     assert!(matches!(
         dispatcher
@@ -202,7 +250,9 @@ async fn search_cancellation_drops_the_in_flight_route() {
         RequestTaskResult::Completed
     ));
     assert!(matches!(
-        dispatcher.join_next().await,
+        timeout(Duration::from_secs(1), dispatcher.join_next())
+            .await
+            .expect("cancelling the first search should release the inline queue"),
         RequestTaskResult::Completed
     ));
     timeout(Duration::from_secs(1), dropped.notified())
@@ -240,6 +290,32 @@ async fn search_cancellation_drops_the_in_flight_route() {
         outgoing_rx.recv().await,
         Some(RpcServerOutboundMessage::Error {
             request_id: RequestId::Integer(8),
+            ..
+        })
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(1), dispatcher.join_next())
+            .await
+            .expect("unknown request should run after earlier inline searches"),
+        RequestTaskResult::Completed
+    ));
+    assert!(matches!(
+        outgoing_rx.recv().await,
+        Some(RpcServerOutboundMessage::Error {
+            request_id: RequestId::Integer(9),
+            ..
+        })
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(1), dispatcher.join_next())
+            .await
+            .expect("repeated initialize should run last in the inline queue"),
+        RequestTaskResult::Completed
+    ));
+    assert!(matches!(
+        outgoing_rx.recv().await,
+        Some(RpcServerOutboundMessage::Response {
+            request_id: RequestId::Integer(10),
             ..
         })
     ));

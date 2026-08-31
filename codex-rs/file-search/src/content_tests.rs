@@ -99,11 +99,17 @@ fn keyword_is_literal_and_invalid_patterns_fail() -> io::Result<()> {
 fn list_respects_recursion_globs_and_ignore_overrides() -> io::Result<()> {
     let temp = TempDir::new()?;
     fs::create_dir_all(temp.path().join("nested"))?;
+    fs::create_dir_all(temp.path().join(".git/info"))?;
     fs::write(temp.path().join("root.rs"), "")?;
-    fs::write(temp.path().join("root.txt"), "")?;
+    fs::write(temp.path().join("ignored.rs"), "")?;
+    fs::write(temp.path().join(".hidden.rs"), "")?;
+    fs::write(temp.path().join("git-ignored.rs"), "")?;
+    fs::write(temp.path().join("git-excluded.rs"), "")?;
     fs::write(temp.path().join("nested/keep.rs"), "")?;
     fs::write(temp.path().join("nested/drop.rs"), "")?;
-    fs::write(temp.path().join(".ignore"), "root.txt\n")?;
+    fs::write(temp.path().join(".ignore"), "ignored.rs\n")?;
+    fs::write(temp.path().join(".gitignore"), "git-ignored.rs\n")?;
+    fs::write(temp.path().join(".git/info/exclude"), "git-excluded.rs\n")?;
     fs::write(temp.path().join(".rgignore"), "nested/keep.rs\n")?;
     let root = PathUri::from_host_native_path(temp.path())?;
     let mut list = options(FileSearchMode::List);
@@ -122,8 +128,18 @@ fn list_respects_recursion_globs_and_ignore_overrides() -> io::Result<()> {
     list.include_ignored = true;
     let ignored = search_files(temp.path(), &list, &CancellationToken::new())?;
     let ignored_paths = relative_paths(&root, &ignored);
-    assert!(ignored_paths.contains(&"root.txt".to_string()));
-    assert!(ignored_paths.contains(&"nested/keep.rs".to_string()));
+    for expected in [
+        ".hidden.rs",
+        "git-excluded.rs",
+        "git-ignored.rs",
+        "ignored.rs",
+        "nested/keep.rs",
+    ] {
+        assert!(
+            ignored_paths.iter().any(|path| path == expected),
+            "include_ignored should restore {expected}"
+        );
+    }
     Ok(())
 }
 

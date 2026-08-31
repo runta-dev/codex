@@ -1,4 +1,5 @@
 mod find_up;
+mod search;
 
 use bytes::Bytes;
 use codex_protocol::config_types::WindowsSandboxLevel;
@@ -21,6 +22,13 @@ pub use find_up::FindUpErrorPolicy;
 pub use find_up::find_nearest_ancestor_with_markers;
 pub use find_up::find_nearest_native_ancestor_with_markers;
 use futures::Stream;
+pub use search::FileSearchCaseMode;
+pub use search::FileSearchMatch;
+pub use search::FileSearchMode;
+pub use search::FileSearchOptions;
+pub use search::FileSearchOutcome;
+pub use search::MAX_FILE_SEARCH_EXCERPT_CHARS;
+pub use search::MAX_FILE_SEARCH_RESULTS;
 use serde::Deserialize;
 use serde::Serialize;
 use std::future::Future;
@@ -43,58 +51,6 @@ pub const MAX_WALK_ENTRIES: usize = 50_000;
 pub const MAX_WALK_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Per-entry or per-error overhead charged to the walk response budget.
 pub const WALK_RESPONSE_ITEM_OVERHEAD_BYTES: usize = 64;
-/// Maximum number of search results accepted by the filesystem search API.
-pub const MAX_FILE_SEARCH_RESULTS: usize = 1_000;
-/// Maximum characters retained for one matching line excerpt.
-pub const MAX_FILE_SEARCH_EXCERPT_CHARS: usize = 300;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum FileSearchMode {
-    Keyword,
-    Regex,
-    List,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum FileSearchCaseMode {
-    Sensitive,
-    Insensitive,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FileSearchOptions {
-    pub mode: FileSearchMode,
-    pub query: Option<String>,
-    pub case_mode: Option<FileSearchCaseMode>,
-    pub recursive: bool,
-    pub include: Vec<String>,
-    pub exclude: Vec<String>,
-    pub include_ignored: bool,
-    pub max_results: usize,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FileSearchMatch {
-    pub path: PathUri,
-    pub line_number: u64,
-    pub excerpt: String,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FileSearchOutcome {
-    pub files: Vec<PathUri>,
-    pub matches: Vec<FileSearchMatch>,
-    pub skipped_binary_files: usize,
-    pub skipped_unreadable_entries: usize,
-    pub errors: Vec<WalkError>,
-    pub truncated: bool,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReadFileOptions {
     pub follow_symlinks: bool,

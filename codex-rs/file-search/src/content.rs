@@ -57,7 +57,7 @@ pub fn search_files(
     )?;
     outcome.truncated = walk_truncated;
     paths.retain(|path| path_selected(root, path, include.as_ref(), exclude.as_ref()));
-    paths.sort_by_key(|left| normalized_relative_path(root, left));
+    paths.sort_by_cached_key(|path| normalized_relative_path(root, path));
     let mut response_bytes = RESPONSE_ENVELOPE_OVERHEAD_BYTES;
     for error in &outcome.errors {
         response_bytes = response_bytes.saturating_add(serialized_item_bytes(error)?);
