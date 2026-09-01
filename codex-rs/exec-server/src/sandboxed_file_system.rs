@@ -14,6 +14,8 @@ use crate::ExecutorFileSystem;
 use crate::ExecutorFileSystemFuture;
 use crate::FILE_READ_CHUNK_SIZE;
 use crate::FileMetadata;
+use crate::FileSearchOptions;
+use crate::FileSearchOutcome;
 use crate::FileSystemReadStream;
 use crate::FileSystemResult;
 use crate::FileSystemSandboxContext;
@@ -34,6 +36,7 @@ use crate::protocol::FsGetMetadataParams;
 use crate::protocol::FsReadDirectoryParams;
 use crate::protocol::FsReadFileParams;
 use crate::protocol::FsRemoveParams;
+use crate::protocol::FsSearchParams;
 use crate::protocol::FsWalkParams;
 use crate::protocol::FsWriteFileParams;
 
@@ -272,6 +275,27 @@ impl SandboxedFileSystem {
         Ok(response)
     }
 
+    async fn search(
+        &self,
+        path: &PathUri,
+        options: FileSearchOptions,
+        sandbox: Option<&FileSystemSandboxContext>,
+    ) -> FileSystemResult<FileSearchOutcome> {
+        let sandbox = require_platform_sandbox(sandbox)?;
+        validate_native_path(path)?;
+        self.run_sandboxed(
+            sandbox,
+            FsHelperRequest::Search(FsSearchParams {
+                path: path.clone(),
+                options,
+                sandbox: None,
+            }),
+        )
+        .await?
+        .expect_search()
+        .map_err(map_sandbox_error)
+    }
+
     async fn remove(
         &self,
         path: &PathUri,
@@ -403,6 +427,15 @@ impl ExecutorFileSystem for SandboxedFileSystem {
         sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, WalkOutcome> {
         Box::pin(SandboxedFileSystem::walk(self, path, options, sandbox))
+    }
+
+    fn search<'a>(
+        &'a self,
+        path: &'a PathUri,
+        options: FileSearchOptions,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, FileSearchOutcome> {
+        Box::pin(SandboxedFileSystem::search(self, path, options, sandbox))
     }
 
     fn remove<'a>(

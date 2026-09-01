@@ -1,4 +1,5 @@
 mod find_up;
+mod search;
 
 use bytes::Bytes;
 use codex_protocol::config_types::WindowsSandboxLevel;
@@ -21,6 +22,13 @@ pub use find_up::FindUpErrorPolicy;
 pub use find_up::find_nearest_ancestor_with_markers;
 pub use find_up::find_nearest_native_ancestor_with_markers;
 use futures::Stream;
+pub use search::FileSearchCaseMode;
+pub use search::FileSearchMatch;
+pub use search::FileSearchMode;
+pub use search::FileSearchOptions;
+pub use search::FileSearchOutcome;
+pub use search::MAX_FILE_SEARCH_EXCERPT_CHARS;
+pub use search::MAX_FILE_SEARCH_RESULTS;
 use serde::Deserialize;
 use serde::Serialize;
 use std::future::Future;
@@ -43,7 +51,6 @@ pub const MAX_WALK_ENTRIES: usize = 50_000;
 pub const MAX_WALK_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Per-entry or per-error overhead charged to the walk response budget.
 pub const WALK_RESPONSE_ITEM_OVERHEAD_BYTES: usize = 64;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReadFileOptions {
     pub follow_symlinks: bool,
@@ -544,6 +551,21 @@ pub trait ExecutorFileSystem: Send + Sync {
         options: WalkOptions,
         sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, WalkOutcome>;
+
+    /// Searches file contents or lists files below a directory.
+    fn search<'a>(
+        &'a self,
+        _path: &'a PathUri,
+        _options: FileSearchOptions,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, FileSearchOutcome> {
+        Box::pin(async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "filesystem search is not supported",
+            ))
+        })
+    }
 
     fn remove<'a>(
         &'a self,

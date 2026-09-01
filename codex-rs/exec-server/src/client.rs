@@ -76,6 +76,8 @@ use crate::protocol::FS_READ_BLOCK_METHOD;
 use crate::protocol::FS_READ_DIRECTORY_METHOD;
 use crate::protocol::FS_READ_FILE_METHOD;
 use crate::protocol::FS_REMOVE_METHOD;
+use crate::protocol::FS_SEARCH_CANCEL_METHOD;
+use crate::protocol::FS_SEARCH_METHOD;
 use crate::protocol::FS_WALK_METHOD;
 use crate::protocol::FS_WRITE_FILE_METHOD;
 use crate::protocol::FsCanonicalizeParams;
@@ -98,6 +100,8 @@ use crate::protocol::FsReadFileParams;
 use crate::protocol::FsReadFileResponse;
 use crate::protocol::FsRemoveParams;
 use crate::protocol::FsRemoveResponse;
+use crate::protocol::FsSearchParams;
+use crate::protocol::FsSearchResponse;
 use crate::protocol::FsWalkParams;
 use crate::protocol::FsWalkResponse;
 use crate::protocol::FsWriteFileParams;
@@ -897,6 +901,18 @@ impl ExecServerClient {
 
     pub async fn fs_walk(&self, params: FsWalkParams) -> Result<FsWalkResponse, ExecServerError> {
         self.call(FS_WALK_METHOD, &params).await
+    }
+
+    pub async fn fs_search(
+        &self,
+        params: FsSearchParams,
+    ) -> Result<FsSearchResponse, ExecServerError> {
+        let rpc_client = self.rpc_client().await?;
+        self.map_rpc_call_result(
+            rpc_client
+                .call_cancellable(FS_SEARCH_METHOD, &params, FS_SEARCH_CANCEL_METHOD)
+                .await,
+        )
     }
 
     pub async fn fs_remove(

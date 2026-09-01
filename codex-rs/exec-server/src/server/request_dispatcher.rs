@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::num::ParseIntError;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::time::Instant;
 
 use codex_exec_server_protocol::JSONRPCError;
@@ -11,8 +14,10 @@ use codex_exec_server_protocol::JSONRPCResponse;
 use codex_exec_server_protocol::RequestId;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use tracing::debug;
 use tracing::warn;
@@ -22,6 +27,9 @@ use crate::protocol::ENVIRONMENT_STATUS_METHOD;
 use crate::protocol::EXEC_SIGNAL_METHOD;
 use crate::protocol::EXEC_TERMINATE_METHOD;
 use crate::protocol::FS_CLOSE_METHOD;
+use crate::protocol::FS_SEARCH_CANCEL_METHOD;
+use crate::protocol::FS_SEARCH_METHOD;
+use crate::protocol::FsSearchCancelParams;
 use crate::protocol::INITIALIZE_METHOD;
 use crate::protocol::INITIALIZED_METHOD;
 use crate::rpc::RpcCallError;
@@ -41,8 +49,24 @@ pub(super) struct RequestDispatcher {
     requests: RpcServerRequestSender,
     telemetry: ExecServerTelemetry,
     lanes: Option<RequestLanes>,
+    inline_tail: Option<oneshot::Receiver<()>>,
     tasks: JoinSet<RequestTaskResult>,
+    cancellable_requests: Arc<StdMutex<HashMap<RequestId, CancellationToken>>>,
     initialized: bool,
+}
+
+struct CancellableRequestGuard {
+    request_id: RequestId,
+    requests: Arc<StdMutex<HashMap<RequestId, CancellationToken>>>,
+}
+
+impl Drop for CancellableRequestGuard {
+    fn drop(&mut self) {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.request_id);
+    }
 }
 
 impl RequestDispatcher {
@@ -73,7 +97,9 @@ impl RequestDispatcher {
             requests,
             telemetry,
             lanes,
+            inline_tail: None,
             tasks: JoinSet::new(),
+            cancellable_requests: Arc::new(StdMutex::new(HashMap::new())),
             initialized: false,
         }
     }
@@ -114,6 +140,28 @@ impl RequestDispatcher {
         &mut self,
         notification: JSONRPCNotification,
     ) -> RequestTaskResult {
+        if notification.method == FS_SEARCH_CANCEL_METHOD {
+            let params = notification.params.unwrap_or(serde_json::Value::Null);
+            let params = match serde_json::from_value::<FsSearchCancelParams>(params) {
+                Ok(params) => params,
+                Err(error) => {
+                    warn!(
+                        "closing exec-server connection after invalid search cancellation: {error}"
+                    );
+                    return RequestTaskResult::ConnectionClosed;
+                }
+            };
+            if let Some(cancelled) = self
+                .cancellable_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&params.request_id)
+                .cloned()
+            {
+                cancelled.cancel();
+            }
+            return RequestTaskResult::Completed;
+        }
         let is_initialized = notification.method == INITIALIZED_METHOD;
         let Some(route) = self.router.notification_route(notification.method.as_str()) else {
             warn!(
@@ -179,33 +227,51 @@ impl RequestDispatcher {
         let started_at = Instant::now();
         let Some((method, route)) = self.router.request_route(request.method.as_str()) else {
             let method = "unknown";
-            self.telemetry
-                .request_queue_completed(method, queued_at.elapsed());
             request_span.record("otel.name", method);
-            if self
-                .outgoing_tx
-                .send(RpcServerOutboundMessage::Error {
-                    request_id: request.id,
-                    error: method_not_found(format!(
-                        "exec-server stub does not implement `{}` yet",
-                        request.method
-                    )),
-                })
-                .await
-                .is_err()
-            {
-                request_span.record("result", "disconnected");
-                self.telemetry
-                    .request_completed(method, "disconnected", started_at.elapsed());
-                return RequestTaskResult::ConnectionClosed;
+            let outgoing_tx = self.outgoing_tx.clone();
+            let telemetry = self.telemetry.clone();
+            let task = async move {
+                telemetry.request_queue_completed(method, queued_at.elapsed());
+                if outgoing_tx
+                    .send(RpcServerOutboundMessage::Error {
+                        request_id: request.id,
+                        error: method_not_found(format!(
+                            "exec-server stub does not implement `{}` yet",
+                            request.method
+                        )),
+                    })
+                    .await
+                    .is_err()
+                {
+                    request_span.record("result", "disconnected");
+                    telemetry.request_completed(method, "disconnected", started_at.elapsed());
+                    return RequestTaskResult::ConnectionClosed;
+                }
+                request_span.record("result", "error");
+                telemetry.request_completed(method, "error", started_at.elapsed());
+                RequestTaskResult::Completed
+            };
+            if self.lanes.is_none() && self.initialized {
+                return self.spawn_inline_task(task);
             }
-            request_span.record("result", "error");
-            self.telemetry
-                .request_completed(method, "error", started_at.elapsed());
-            return RequestTaskResult::Completed;
+            return task.await;
         };
 
         request_span.record("otel.name", method);
+        let request_id = request.id.clone();
+        let cancellation_response_id = request_id.clone();
+        let is_cancellable = method == FS_SEARCH_METHOD;
+        let cancellation = is_cancellable.then(CancellationToken::new);
+        let cancellation_guard = cancellation.as_ref().map(|cancelled| {
+            self.cancellable_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(request_id.clone(), cancelled.clone());
+            CancellableRequestGuard {
+                request_id,
+                requests: Arc::clone(&self.cancellable_requests),
+            }
+        });
         let route_setup_started_at = Instant::now();
         let route = route(Arc::clone(&self.handler), request);
         let route_setup_duration = route_setup_started_at.elapsed();
@@ -213,12 +279,22 @@ impl RequestDispatcher {
         let mut disconnected_rx = self.disconnected_rx.clone();
         let telemetry = self.telemetry.clone();
         let task = async move {
+            let _cancellation_guard = cancellation_guard;
             telemetry.request_queue_completed(
                 method,
                 queued_at.elapsed().saturating_sub(route_setup_duration),
             );
             let message = tokio::select! {
                 message = route.instrument(request_span.clone()) => message,
+                _ = async {
+                    match cancellation {
+                        Some(cancelled) => cancelled.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => Some(RpcServerOutboundMessage::Error {
+                    request_id: cancellation_response_id,
+                    error: invalid_request("filesystem search cancelled".to_string()),
+                }),
                 _ = disconnected_rx.changed() => {
                     request_span.record("result", "disconnected");
                     telemetry.request_completed(method, "disconnected", started_at.elapsed());
@@ -244,8 +320,11 @@ impl RequestDispatcher {
         };
 
         let Some(RequestLanes { ordinary, control }) = &self.lanes else {
-            // Keep requests ordered when concurrent dispatch is not enabled.
-            return task.await;
+            // Finish the handshake before queued requests can observe session state.
+            if !self.initialized {
+                return task.await;
+            }
+            return self.spawn_inline_task(task);
         };
         // Finish the handshake before concurrent requests can observe session state.
         if method == INITIALIZE_METHOD || !self.initialized {
@@ -272,6 +351,24 @@ impl RequestDispatcher {
                 return RequestTaskResult::ConnectionClosed;
             };
             task.await
+        });
+        RequestTaskResult::Completed
+    }
+
+    fn spawn_inline_task(
+        &mut self,
+        task: impl Future<Output = RequestTaskResult> + Send + 'static,
+    ) -> RequestTaskResult {
+        let predecessor = self.inline_tail.take();
+        let (completion_tx, completion_rx) = oneshot::channel();
+        self.inline_tail = Some(completion_rx);
+        self.tasks.spawn(async move {
+            if let Some(predecessor) = predecessor {
+                let _ = predecessor.await;
+            }
+            let result = task.await;
+            let _ = completion_tx.send(());
+            result
         });
         RequestTaskResult::Completed
     }

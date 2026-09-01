@@ -3027,6 +3027,7 @@ dependencies = [
  "codex-config",
  "codex-exec-server-protocol",
  "codex-exec-server-test-support",
+ "codex-file-search",
  "codex-file-system",
  "codex-http-client",
  "codex-network-proxy",
@@ -3229,14 +3230,19 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "codex-file-system",
+ "codex-utils-path-uri",
  "crossbeam-channel",
+ "globset",
  "ignore",
  "nucleo",
  "pretty_assertions",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

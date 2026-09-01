@@ -880,6 +880,9 @@
             "runtime_metrics": {
               "type": "boolean"
             },
+            "search_file": {
+              "type": "boolean"
+            },
             "search_tool": {
               "type": "boolean"
             },
@@ -6148,6 +6151,9 @@
           "$ref": "#/definitions/FeatureToml_for_RolloutBudgetConfigToml"
         },
         "runtime_metrics": {
+          "type": "boolean"
+        },
+        "search_file": {
           "type": "boolean"
         },
         "search_tool": {

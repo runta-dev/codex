@@ -35,8 +35,10 @@ use nucleo::pattern::AtomKind;
 use nucleo::pattern::Pattern;
 
 mod cli;
+mod content;
 
 pub use cli::Cli;
+pub use content::search_files;
 
 /// A single match result returned from the search.
 ///

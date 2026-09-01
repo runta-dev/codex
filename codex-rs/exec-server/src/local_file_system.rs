@@ -25,6 +25,8 @@ use crate::ExecutorFileSystem;
 use crate::ExecutorFileSystemFuture;
 use crate::FILE_READ_CHUNK_SIZE;
 use crate::FileMetadata;
+use crate::FileSearchOptions;
+use crate::FileSearchOutcome;
 use crate::FileSystemReadStream;
 use crate::FileSystemResult;
 use crate::FileSystemSandboxContext;
@@ -199,6 +201,16 @@ impl LocalFileSystem {
         file_system.walk(path, options, sandbox).await
     }
 
+    async fn search(
+        &self,
+        path: &PathUri,
+        options: FileSearchOptions,
+        sandbox: Option<&FileSystemSandboxContext>,
+    ) -> FileSystemResult<FileSearchOutcome> {
+        let (file_system, sandbox) = self.file_system_for(sandbox)?;
+        file_system.search(path, options, sandbox).await
+    }
+
     async fn remove(
         &self,
         path: &PathUri,
@@ -296,6 +308,15 @@ impl ExecutorFileSystem for LocalFileSystem {
         sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, WalkOutcome> {
         Box::pin(LocalFileSystem::walk(self, path, options, sandbox))
+    }
+
+    fn search<'a>(
+        &'a self,
+        path: &'a PathUri,
+        options: FileSearchOptions,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, FileSearchOutcome> {
+        Box::pin(LocalFileSystem::search(self, path, options, sandbox))
     }
 
     fn remove<'a>(
@@ -526,6 +547,20 @@ impl ExecutorFileSystem for UnsandboxedFileSystem {
         Box::pin(async move {
             reject_platform_sandbox_context(sandbox)?;
             self.file_system.walk(path, options, /*sandbox*/ None).await
+        })
+    }
+
+    fn search<'a>(
+        &'a self,
+        path: &'a PathUri,
+        options: FileSearchOptions,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, FileSearchOutcome> {
+        Box::pin(async move {
+            reject_platform_sandbox_context(sandbox)?;
+            self.file_system
+                .search(path, options, /*sandbox*/ None)
+                .await
         })
     }
 
@@ -1023,6 +1058,25 @@ impl ExecutorFileSystem for DirectFileSystem {
             tokio::task::spawn_blocking(move || Self::sync_walk(&path, options, &cancelled))
                 .await
                 .map_err(|err| io::Error::other(format!("filesystem task failed: {err}")))?
+        })
+    }
+
+    fn search<'a>(
+        &'a self,
+        path: &'a PathUri,
+        options: FileSearchOptions,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, FileSearchOutcome> {
+        Box::pin(async move {
+            reject_sandbox_context(sandbox)?;
+            let path = path.to_abs_path()?;
+            let cancelled = CancellationToken::new();
+            let _cancel_on_drop = cancelled.clone().drop_guard();
+            tokio::task::spawn_blocking(move || {
+                codex_file_search::search_files(path.as_path(), &options, &cancelled)
+            })
+            .await
+            .map_err(|err| io::Error::other(format!("filesystem task failed: {err}")))?
         })
     }
 

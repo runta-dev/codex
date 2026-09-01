@@ -57,6 +57,7 @@ pub(crate) struct TurnEnvironment {
     pub(crate) executor_platform_os: Option<String>,
     pub(crate) shell_snapshot: ShellSnapshotTask,
     pub(crate) shell_snapshot_v2_supported: bool,
+    pub(crate) file_search_supported: bool,
 }
 
 impl TurnEnvironment {
@@ -67,6 +68,7 @@ impl TurnEnvironment {
         shell: Option<shell::Shell>,
     ) -> Self {
         debug_assert!(matches!(selection.config, EnvironmentConfigState::Ready(_)));
+        let file_search_supported = !environment.is_remote();
         Self {
             selection,
             config_origin,
@@ -77,6 +79,7 @@ impl TurnEnvironment {
             executor_platform_os: None,
             shell_snapshot: futures::future::ready(None).boxed().shared(),
             shell_snapshot_v2_supported: false,
+            file_search_supported,
         }
     }
 

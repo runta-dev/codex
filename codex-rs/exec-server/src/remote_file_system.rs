@@ -15,6 +15,8 @@ use crate::ExecServerError;
 use crate::ExecutorFileSystem;
 use crate::ExecutorFileSystemFuture;
 use crate::FileMetadata;
+use crate::FileSearchOptions;
+use crate::FileSearchOutcome;
 use crate::FileSystemReadStream;
 use crate::FileSystemResult;
 use crate::FileSystemSandboxContext;
@@ -33,6 +35,7 @@ use crate::protocol::FsGetMetadataParams;
 use crate::protocol::FsReadDirectoryParams;
 use crate::protocol::FsReadFileParams;
 use crate::protocol::FsRemoveParams;
+use crate::protocol::FsSearchParams;
 use crate::protocol::FsWalkParams;
 use crate::protocol::FsWriteFileParams;
 
@@ -261,6 +264,24 @@ impl RemoteFileSystem {
             .map_err(map_remote_error)
     }
 
+    async fn search(
+        &self,
+        path: &PathUri,
+        options: FileSearchOptions,
+        sandbox: Option<&FileSystemSandboxContext>,
+    ) -> FileSystemResult<FileSearchOutcome> {
+        trace!("remote fs search");
+        let client = self.client.get().await.map_err(map_remote_error)?;
+        client
+            .fs_search(FsSearchParams {
+                path: path.clone(),
+                options,
+                sandbox: remote_sandbox_context(sandbox),
+            })
+            .await
+            .map_err(map_remote_error)
+    }
+
     async fn remove(
         &self,
         path: &PathUri,
@@ -379,6 +400,15 @@ impl ExecutorFileSystem for RemoteFileSystem {
         sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, WalkOutcome> {
         Box::pin(RemoteFileSystem::walk(self, path, options, sandbox))
+    }
+
+    fn search<'a>(
+        &'a self,
+        path: &'a PathUri,
+        options: FileSearchOptions,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, FileSearchOutcome> {
+        Box::pin(RemoteFileSystem::search(self, path, options, sandbox))
     }
 
     fn remove<'a>(
